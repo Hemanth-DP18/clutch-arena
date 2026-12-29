@@ -497,7 +497,7 @@ router.put('/events/:id/room',async(req,res)=>{
 
 router.delete('/events/:id',async(req,res)=>{
   const event=await getEvent(req.params.id);
-  if(!requireOrganizer(event,req.body?.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,req.body?.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   const teams=await getTeams(event!.id);
   await archiveEvent(event!,teams);
   const client=await pool.connect();
