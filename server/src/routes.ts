@@ -7,12 +7,22 @@ type Squad = { id:string; name:string; roster:{name:string;uid:string;playerId?:
 type Team = { id:string; lobbySquadNumbers?:Record<string,number>; squadId?:string; eventId:string; name:string; captain:string; roster:{name:string;uid:string;playerId?:string;caid?:string}[]; slot:number; group?:string; createdAt:string; results:{placement:number;kills:number;confirmed:boolean}[]; accessHash:string };
 type Event = { id:string; scoringMode?:'ffws'|'custom'; eliminationPointsPerKill?:number; placementPoints?:number[]; name:string; game:string; type:'Tournament'|'Scrim'; format?:'Solo'|'Squad'; mode:string; matches:number; groups:number; teamLimit:number; status:string; stage:string; createdAt:string; completedAt?:string; organizerHash:string; organizerPlayerId?:string; roomReleaseMinutes?:number; roomId?:string; roomPassword?:string; registrationOpensAt?:string; registrationClosesAt?:string; autoScheduleStartAt?:string; matchIntervalMinutes?:number; groupRooms?:Record<string,{roomId:string;roomPassword:string}>; matchSchedule?:MatchSlot[] };
 const router = Router();
+// Express 4 does not forward rejected async route promises automatically.
+const routeRegistrar = router as any;
+for (const method of ['get','post','put','patch','delete','options','head']) {
+  const original = routeRegistrar[method].bind(router);
+  routeRegistrar[method] = (path: string, ...handlers: any[]) => original(path, ...handlers.map(handler =>
+    typeof handler === 'function' && handler.constructor?.name === 'AsyncFunction'
+      ? (req: Request, res: Response, next: (error?: unknown) => void) => Promise.resolve(handler(req,res,next)).catch(next)
+      : handler
+  ));
+}
 const digest = (value:string) => createHash('sha256').update(value).digest('hex');
 const makePasswordHash=(password:string,salt:string)=>scryptSync(password,salt,64).toString('hex');
 const validPlayerUid=(uid:unknown)=>typeof uid==='string'&&/^\d{5,20}$/.test(uid.trim());
 const playerFromToken=async(token:unknown)=>{
   if(typeof token!=='string'||token.length<32)return undefined;
-  const result=await pool.query('SELECT id,username,profile FROM ca_players WHERE token_hash=$1',[digest(token)]);
+  const result=await pool.query('SELECT id,username,profile FROM ca_players WHERE token_hash=$1 AND token_expires_at > now()',[digest(token)]);
   const row=result.rows[0];if(!row)return undefined;
   const profile={...(row.profile||{})};
   if(!profile.caid){
@@ -122,8 +132,33 @@ export async function cleanupInactiveSquads() {
   return result.rowCount||0;
 }
 
-const requireOrganizer = (event:Event|undefined,token:unknown) => Boolean(event && typeof token==='string' && token.length>0 && digest(token)===event.organizerHash);
+const requireOrganizer = async (event:Event|undefined,token:unknown,authorization: string|undefined) => { if(!event||typeof token!=='string'||!token||digest(token)!==event.organizerHash)return false; const player=await playerFromToken(authorization?.replace(/^Bearer\\s+/i,'')); return Boolean(player&&event.organizerPlayerId===player.id); };
 const requireTeam = (team:Team|undefined,eventId:string,token:unknown) => Boolean(team && team.eventId===eventId && typeof token==='string' && token.length>0 && digest(token)===team.accessHash);
+const nextAvailableSlot = (teams:Team[]) => {
+  const occupied=new Set(teams.map(team=>Number(team.slot)).filter(slot=>Number.isInteger(slot)&&slot>0));
+  let slot=1;while(occupied.has(slot))slot++;return slot;
+};
+
+// Serialize registrations per event. The event row lock makes capacity checks and
+// slot assignment atomic across concurrent requests, including registrations from
+// different application instances.
+const withLockedEventRegistration = async <T>(eventId:string, work:(client:any,event:Event,teams:Team[])=>Promise<T>):Promise<T> => {
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked=await client.query('SELECT id,data FROM ca_events WHERE id=$1 FOR UPDATE',[eventId]);
+    if(!locked.rows[0]) throw Object.assign(new Error('EVENT_NOT_FOUND'),{code:'EVENT_NOT_FOUND'});
+    const event={id:locked.rows[0].id,...locked.rows[0].data,scoringMode:'ffws',eliminationPointsPerKill:1,placementPoints:[12,9,8,7,6,5,4,3,2,1,0,0]} as Event;
+    const result=await client.query("SELECT id,data FROM ca_teams WHERE event_id=$1 ORDER BY (data->>'slot')::int,id",[eventId]);
+    const teams=result.rows.map((row:any)=>({id:row.id,...row.data}) as Team);
+    const value=await work(client,event,teams);
+    await client.query('COMMIT');
+    return value;
+  } catch(error) {
+    try { await client.query('ROLLBACK'); } catch {}
+    throw error;
+  } finally { client.release(); }
+};
 
 
 router.post('/players/register',async(req,res)=>{
@@ -134,7 +169,7 @@ router.post('/players/register',async(req,res)=>{
   for(let attempt=0;attempt<8;attempt++){
     caid='CAID-'+randomBytes(4).toString('hex').toUpperCase();
     try{
-      await pool.query('INSERT INTO ca_players(id,username,password_salt,password_hash,token_hash,profile) VALUES($1,$2,$3,$4,$5,$6::jsonb)',[id,username,salt,passwordHash,digest(token),JSON.stringify({displayName,uid,caid,createdAt:new Date().toISOString()})]);
+      await pool.query('INSERT INTO ca_players(id,username,password_salt,password_hash,token_hash,token_expires_at,profile) VALUES($1,$2,$3,$4,$5,now()+interval \'30 days\',$6::jsonb)',[id,username,salt,passwordHash,digest(token),JSON.stringify({displayName,uid,caid,createdAt:new Date().toISOString()})]);
       break;
     }catch(error:any){
       if(error?.code==='23505' && String(error?.constraint||'').includes('username'))return bad(res,'That username is already taken. Choose another.',409);
@@ -159,23 +194,36 @@ router.post('/players/login',async(req,res)=>{
     }
     if(!profile.caid)return bad(res,'Could not assign a Clutch Arena ID. Please try again.',503);
   }
-  await pool.query('UPDATE ca_players SET token_hash=$2,profile=$3::jsonb,updated_at=now() WHERE id=$1',[row.id,digest(token),JSON.stringify(profile)]);
+  await pool.query('UPDATE ca_players SET token_hash=$2,token_expires_at=now()+interval \'30 days\',profile=$3::jsonb,updated_at=now() WHERE id=$1',[row.id,digest(token),JSON.stringify(profile)]);
   res.json({token,profile:{id:row.id,username:row.username,...profile}});
 });
 router.get('/players/me',async(req,res)=>{const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\s+/i,''));if(!player)return bad(res,'Please sign in again.',401);res.json({profile:player});});
 router.get('/players/notifications',async(req,res)=>{const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\s+/i,''));if(!player)return bad(res,'Sign in to view reports.',401);const rows=await pool.query('SELECT id,data FROM ca_notifications WHERE player_id=$1 ORDER BY created_at DESC LIMIT 50',[player.id]);res.json({notifications:rows.rows.map(row=>({id:row.id,...row.data}))});});
 router.post('/events/:id/players/register',async(req,res)=>{
-  const event=await getEvent(req.params.id);if(!event)return bad(res,'Event not found',404);if(event.format!=='Solo')return bad(res,'This event is for squads. Use team registration instead.',409);
-  const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\s+/i,''));if(!player)return bad(res,'Sign in to your individual profile before registering.',401);
+  const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\\s+/i,''));if(!player)return bad(res,'Sign in to your individual profile before registering.',401);
   const playerUid=validPlayerUid(player.uid)?player.uid:'';
   if(!player.caid)return bad(res,'Your player profile is missing its CAID. Please sign in again.',409);
-  const entrants=await getTeams(event.id);const current=statusFor(event,entrants.length);if(current!=='Registration open')return bad(res,current==='Registration scheduled'?'Registration has not opened yet':'Registration is closed',409);
-  if(entrants.some(t=>t.roster?.some(p=>p.playerId===player.id || (playerUid && p.uid===playerUid))))return bad(res,'This player is already registered for this event.',409);
-  if(event.teamLimit>0&&entrants.length>=event.teamLimit)return bad(res,'This event has reached its player limit.',409);
-  const slot=entrants.length+1;const accessToken=randomBytes(32).toString('hex');const displayName=String(player.displayName).slice(0,30);
-  const entrant:Team={id:randomUUID(),eventId:event.id,name:displayName,captain:displayName,roster:[{name:displayName,uid:playerUid,playerId:player.id,caid:player.caid}],slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor(entrants.length/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(accessToken)};
-  await pool.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[entrant.id,event.id,JSON.stringify(entrant)]);
-  res.status(201).json({entrant:{id:entrant.id,eventId:event.id,name:entrant.name,slot:entrant.slot,group:entrant.group},accessToken});
+  const accessToken=randomBytes(32).toString('hex');const displayName=String(player.displayName).slice(0,30);
+  try {
+    const entrant=await withLockedEventRegistration(req.params.id,async(client,event,entrants)=>{
+      if(event.format!=='Solo')throw Object.assign(new Error('SQUAD_EVENT'),{code:'SQUAD_EVENT'});
+      const current=statusFor(event,entrants.length);if(current!=='Registration open')throw Object.assign(new Error(current),{code:'REGISTRATION_CLOSED'});
+      if(entrants.some(t=>t.roster?.some(p=>p.playerId===player.id || (playerUid&&p.uid===playerUid))))throw Object.assign(new Error('DUPLICATE_PLAYER'),{code:'DUPLICATE_PLAYER'});
+      if(event.teamLimit>0&&entrants.length>=event.teamLimit)throw Object.assign(new Error('CAPACITY'),{code:'CAPACITY'});
+      const slot=nextAvailableSlot(entrants);
+      const team:Team={id:randomUUID(),eventId:event.id,name:displayName,captain:displayName,roster:[{name:displayName,uid:playerUid,playerId:player.id,caid:player.caid}],slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor((slot-1)/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(accessToken)};
+      await client.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[team.id,event.id,JSON.stringify(team)]);
+      return team;
+    });
+    res.status(201).json({entrant:{id:entrant.id,eventId:entrant.eventId,name:entrant.name,slot:entrant.slot,group:entrant.group},accessToken});
+  } catch(error:any) {
+    if(error?.code==='EVENT_NOT_FOUND')return bad(res,'Event not found',404);
+    if(error?.code==='SQUAD_EVENT')return bad(res,'This event is for squads. Use team registration instead.',409);
+    if(error?.code==='REGISTRATION_CLOSED')return bad(res,error.message==='Registration scheduled'?'Registration has not opened yet':'Registration is closed',409);
+    if(error?.code==='DUPLICATE_PLAYER')return bad(res,'This player is already registered for this event.',409);
+    if(error?.code==='CAPACITY')return bad(res,'This event has reached its player limit.',409);
+    throw error;
+  }
 });
 
 router.get('/events',async(req,res)=>{
@@ -213,25 +261,33 @@ router.get('/events/:id',async(req,res)=>{
 });
 
 router.post('/events/:id/teams',async(req,res)=>{
-  const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\s+/i,''));if(!player)return bad(res,'Sign in before registering for an event.',401);
-  const event=await getEvent(req.params.id); const input=req.body||{};
-  if(!event) return bad(res,'Event not found',404);
-  const teams=await getTeams(event.id);
-  const current=statusFor(event,teams.length);
-  if(current!=='Registration open') return bad(res,current==='Registration scheduled'?'Registration has not opened yet':'Registration is closed',409);
-  const roster=Array.isArray(input.players)?input.players:[];
-  if(event.format==='Solo') return bad(res,'This is a solo event. Register with an individual player profile.',409);
-  const validPlayers=roster.length>=4&&roster.length<=5&&roster.every((p:any)=>typeof p?.name==='string'&&p.name.trim().length>=2&&p.name.trim().length<=30&&validPlayerUid(typeof p?.uid==='string'?p.uid.trim():null));
+  const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\\s+/i,''));if(!player)return bad(res,'Sign in before registering for an event.',401);
+  const input=req.body||{},roster=Array.isArray(input.players)?input.players:[];
+  if(typeof input.name!=='string'||input.name.trim().length<2||input.name.trim().length>40||!validRoster(roster)||typeof input.accessToken!=='string'||input.accessToken.length<32)return bad(res,'Enter a team name and 4–5 players with unique numeric UIDs (5–20 digits).');
   const playerUids=roster.map((p:any)=>String(p.uid).trim());
-  if(typeof input.name!=='string'||input.name.trim().length<2||input.name.trim().length>40||!validPlayers||new Set(playerUids).size!==playerUids.length||typeof input.accessToken!=='string'||input.accessToken.length<32) return bad(res,'Enter a team name and 4–5 players with unique numeric UIDs (5–20 digits).');
-  if(event.teamLimit>0&&teams.length>=event.teamLimit) return bad(res,'This event has reached its team registration limit',409);
-  if(teams.some(t=>t.name.toLowerCase()===input.name.trim().toLowerCase())) return bad(res,'That team name is already registered',409);
-  const uidSet=new Set(playerUids);
-  if(teams.some(t=>(t.roster||[]).some(p=>uidSet.has(p.uid)))) return bad(res,'One or more players are already registered with another team in this event.',409);
-  const slot=teams.length+1;
-  const team:Team={id:randomUUID(),eventId:event.id,name:input.name.trim().slice(0,60),captain:String(roster[0].name).trim(),roster:roster.map((p:any)=>({name:String(p.name).trim(),uid:String(p.uid).trim()})),slot,group:event.type==='Tournament'?`Group ${String.fromCharCode(65+Math.floor(teams.length/12))}`:undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(input.accessToken)};
-  await pool.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[team.id,event.id,JSON.stringify(team)]);
-  res.status(201).json({team:{id:team.id}});
+  try {
+    const team=await withLockedEventRegistration(req.params.id,async(client,event,teams)=>{
+      if(event.format==='Solo')throw Object.assign(new Error('SOLO_EVENT'),{code:'SOLO_EVENT'});
+      const current=statusFor(event,teams.length);if(current!=='Registration open')throw Object.assign(new Error(current),{code:'REGISTRATION_CLOSED'});
+      if(event.teamLimit>0&&teams.length>=event.teamLimit)throw Object.assign(new Error('CAPACITY'),{code:'CAPACITY'});
+      if(teams.some(t=>t.name.toLowerCase()===input.name.trim().toLowerCase()))throw Object.assign(new Error('DUPLICATE_NAME'),{code:'DUPLICATE_NAME'});
+      const uidSet=new Set(playerUids);
+      if(teams.some(t=>(t.roster||[]).some(p=>uidSet.has(p.uid))))throw Object.assign(new Error('DUPLICATE_UID'),{code:'DUPLICATE_UID'});
+      const slot=nextAvailableSlot(teams);
+      const created:Team={id:randomUUID(),eventId:event.id,name:input.name.trim().slice(0,60),captain:String(roster[0].name).trim(),roster:roster.map((p:any)=>({name:String(p.name).trim(),uid:String(p.uid).trim()})),slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor((slot-1)/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(input.accessToken)};
+      await client.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[created.id,event.id,JSON.stringify(created)]);
+      return created;
+    });
+    res.status(201).json({team:{id:team.id}});
+  } catch(error:any) {
+    if(error?.code==='EVENT_NOT_FOUND')return bad(res,'Event not found',404);
+    if(error?.code==='SOLO_EVENT')return bad(res,'This is a solo event. Register with an individual player profile.',409);
+    if(error?.code==='REGISTRATION_CLOSED')return bad(res,error.message==='Registration scheduled'?'Registration has not opened yet':'Registration is closed',409);
+    if(error?.code==='CAPACITY')return bad(res,'This event has reached its team registration limit',409);
+    if(error?.code==='DUPLICATE_NAME')return bad(res,'That team name is already registered',409);
+    if(error?.code==='DUPLICATE_UID')return bad(res,'One or more players are already registered with another team in this event.',409);
+    throw error;
+  }
 });
 
 // A squad is created independently of any event. Its invite code is only returned once.
@@ -354,23 +410,6 @@ router.post('/teams/join',async(req,res)=>{
   res.status(201).json({squad:{id:result.rows[0].id,name:data.name,logo:data.logo||'',roster:data.roster,createdAt:data.createdAt,role:'Player'}});
 });
 
-router.post('/teams',async(req,res)=>{
-  const input=req.body||{};
-  if(typeof input.name!=='string'||input.name.trim().length<2||input.name.trim().length>40||!validRoster(input.players)||typeof input.accessToken!=='string'||input.accessToken.length<32) return bad(res,'Enter a team name and 4–5 players with unique numeric player UIDs (5–20 digits).');
-  const accessHash=digest(input.accessToken);
-  const id=randomUUID();
-  const code='CA-'+randomBytes(4).toString('hex').toUpperCase();
-  const codeHash=digest(code);
-  const squad:Squad={id,name:input.name.trim(),roster:input.players.map((p:{name:string;uid:string})=>({name:p.name.trim(),uid:p.uid.trim()})),createdAt:new Date().toISOString(),accessHash,codeHash};
-  try {
-    await pool.query('INSERT INTO ca_squads(id,code_hash,data) VALUES($1,$2,$3::jsonb)',[id,codeHash,JSON.stringify({name:squad.name,roster:squad.roster,createdAt:squad.createdAt,accessHash})]);
-  } catch(error:any) {
-    if(error?.code==='23505') return bad(res,'Please generate your team again; the invite code collided.',409);
-    throw error;
-  }
-  res.status(201).json({squad:{id,name:squad.name,roster:squad.roster,createdAt:squad.createdAt},teamCode:code});
-});
-
 router.get('/teams/:id',async(req,res)=>{
   const squad=await getSquad(req.params.id);
   if(!requireSquad(squad,req.header('x-team-access'))) return bad(res,'Team access denied',403);
@@ -411,49 +450,58 @@ router.post('/events/:id/teams/register-squad',async(req,res)=>{
 });
 
 router.post('/events/:id/teams/register-code',async(req,res)=>{
-  const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\s+/i,''));if(!player)return bad(res,'Sign in before registering for an event.',401);
-  const event=await getEvent(req.params.id);const input=req.body||{};
-  if(!event) return bad(res,'Event not found',404);
-  const code=typeof input.teamCode==='string'?input.teamCode.trim().toUpperCase().replace(/\s+/g,''):'';
-  const captainUid=typeof input.captainUid==='string'?input.captainUid.trim():'';
-  if(event.format==='Solo') return bad(res,'This is a solo event. Register with an individual player profile.',409);
-  if(!/^CA-[A-F0-9]{8}$/.test(code)||!/^\d{5,20}$/.test(captainUid)) return bad(res,'Enter a valid team code and captain UID.');
+  const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\\s+/i,''));if(!player)return bad(res,'Sign in before registering for an event.',401);
+  const input=req.body||{},code=typeof input.teamCode==='string'?input.teamCode.trim().toUpperCase().replace(/\\s+/g,''):'',captainUid=typeof input.captainUid==='string'?input.captainUid.trim():'';
+  if(!/^CA-[A-F0-9]{8}$/.test(code)||!/^\\d{5,20}$/.test(captainUid))return bad(res,'Enter a valid team code and captain UID.');
   const found=await pool.query('SELECT id,data,code_hash FROM ca_squads WHERE code_hash=$1',[digest(code)]);
-  if(!found.rows[0]) return bad(res,'Team code not found. Check the code and try again.',404);
+  if(!found.rows[0])return bad(res,'Team code not found. Check the code and try again.',404);
   const squad={id:found.rows[0].id,...found.rows[0].data,codeHash:found.rows[0].code_hash} as Squad;
-  if(squad.roster[0]?.uid!==captainUid) return bad(res,'Captain UID verification failed. Only the registered captain UID can confirm this squad.',403);
-  if(!validRoster(squad.roster)) return bad(res,'This squad roster needs to be corrected before registration.');
-  const teams=await getTeams(event.id);
-  const current=statusFor(event,teams.length);
-  if(current!=='Registration open') return bad(res,current==='Registration scheduled'?'Registration has not opened yet':'Registration is closed',409);
-  if(event.teamLimit>0&&teams.length>=event.teamLimit) return bad(res,'This event has reached its team registration limit',409);
-  if(teams.some(t=>t.squadId===squad.id)) return bad(res,'This squad is already registered for this event.',409);
-  if(teams.some(t=>t.name.toLowerCase()===squad.name.toLowerCase())) return bad(res,'A team with this name is already registered for this event.',409);
-  const playerUids=new Set(squad.roster.map(p=>p.uid));
-  if(teams.some(t=>t.roster.some(p=>playerUids.has(p.uid)))) return bad(res,'One or more players are already registered with another team in this event.',409);
-  const slot=teams.length+1;
+  if(squad.roster[0]?.uid!==captainUid)return bad(res,'Captain UID verification failed. Only the registered captain UID can confirm this squad.',403);
+  if(!validRoster(squad.roster))return bad(res,'This squad roster needs to be corrected before registration.');
   const accessToken=randomBytes(32).toString('hex');
-  const team:Team={id:randomUUID(),squadId:squad.id,eventId:event.id,name:squad.name,captain:squad.roster[0].name,roster:squad.roster,slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor(teams.length/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(accessToken)};
-  await pool.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[team.id,event.id,JSON.stringify(team)]);
-  await pool.query('UPDATE ca_squads SET updated_at=now() WHERE id=$1',[squad.id]);
-  res.status(201).json({team:{id:team.id,squadId:squad.id,name:team.name,eventId:event.id},accessToken});
+  try {
+    const team=await withLockedEventRegistration(req.params.id,async(client,event,teams)=>{
+      if(event.format==='Solo')throw Object.assign(new Error('SOLO_EVENT'),{code:'SOLO_EVENT'});
+      const current=statusFor(event,teams.length);if(current!=='Registration open')throw Object.assign(new Error(current),{code:'REGISTRATION_CLOSED'});
+      if(event.teamLimit>0&&teams.length>=event.teamLimit)throw Object.assign(new Error('CAPACITY'),{code:'CAPACITY'});
+      if(teams.some(t=>t.squadId===squad.id))throw Object.assign(new Error('DUPLICATE_SQUAD'),{code:'DUPLICATE_SQUAD'});
+      if(teams.some(t=>t.name.toLowerCase()===squad.name.toLowerCase()))throw Object.assign(new Error('DUPLICATE_NAME'),{code:'DUPLICATE_NAME'});
+      const playerUids=new Set(squad.roster.map(p=>p.uid));
+      if(teams.some(t=>t.roster.some(p=>playerUids.has(p.uid))))throw Object.assign(new Error('DUPLICATE_UID'),{code:'DUPLICATE_UID'});
+      const slot=teams.length+1;
+      const created:Team={id:randomUUID(),squadId:squad.id,eventId:event.id,name:squad.name,captain:squad.roster[0].name,roster:squad.roster,slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor((slot-1)/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(accessToken)};
+      await client.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[created.id,event.id,JSON.stringify(created)]);
+      await client.query('UPDATE ca_squads SET updated_at=now() WHERE id=$1',[squad.id]);
+      return created;
+    });
+    res.status(201).json({team:{id:team.id,squadId:squad.id,name:team.name,eventId:team.eventId},accessToken});
+  } catch(error:any) {
+    if(error?.code==='EVENT_NOT_FOUND')return bad(res,'Event not found',404);
+    if(error?.code==='SOLO_EVENT')return bad(res,'This is a solo event. Register with an individual player profile.',409);
+    if(error?.code==='REGISTRATION_CLOSED')return bad(res,error.message==='Registration scheduled'?'Registration has not opened yet':'Registration is closed',409);
+    if(error?.code==='CAPACITY')return bad(res,'This event has reached its team registration limit',409);
+    if(error?.code==='DUPLICATE_SQUAD')return bad(res,'This squad is already registered for this event.',409);
+    if(error?.code==='DUPLICATE_NAME')return bad(res,'A team with this name is already registered for this event.',409);
+    if(error?.code==='DUPLICATE_UID')return bad(res,'One or more players are already registered with another team in this event.',409);
+    throw error;
+  }
 });
 
 router.post('/events/:id/organizer-room',async(req,res)=>{
   const event=await getEvent(req.params.id);
-  if(!requireOrganizer(event,req.body?.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,req.body?.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   res.json({roomId:event!.roomId||'',roomPassword:event!.roomPassword||'',groupRooms:event!.groupRooms||{},roomReleaseMinutes:10});
 });
 
 router.put('/events/:id/room',async(req,res)=>{
   const event=await getEvent(req.params.id);
-  if(!requireOrganizer(event,req.body?.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,req.body?.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   if(event!.type==='Tournament'){const rooms=req.body.groupRooms&&typeof req.body.groupRooms==='object'?req.body.groupRooms:{};const clean:Record<string,{roomId:string;roomPassword:string}>={};for(const [group,value] of Object.entries(rooms) as [string,any][]){const id=String(value?.roomId||'').trim().slice(0,80),pw=String(value?.roomPassword||'').trim().slice(0,80);if((id&&!pw)||(!id&&pw))return bad(res,'Enter both room credentials for '+group+'.');if(id&&pw)clean[group.slice(0,30)]={roomId:id,roomPassword:pw};}if(!Object.keys(clean).length)return bad(res,'Add room credentials for at least one group.');event!.groupRooms=clean;event!.roomId=undefined;event!.roomPassword=undefined;}else{const id=String(req.body.roomId||'').trim().slice(0,80),pw=String(req.body.roomPassword||'').trim().slice(0,80);if(!id||!pw)return bad(res,'Enter both the room ID and room password');event!.roomId=id;event!.roomPassword=pw;}event!.roomReleaseMinutes=10;await saveEvent(event!);res.json({ok:true,roomReleaseMinutes:event!.roomReleaseMinutes});
 });
 
 router.delete('/events/:id',async(req,res)=>{
   const event=await getEvent(req.params.id);
-  if(!requireOrganizer(event,req.body?.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,req.body?.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   const teams=await getTeams(event!.id);
   await archiveEvent(event!,teams);
   const client=await pool.connect();
@@ -464,7 +512,7 @@ router.delete('/events/:id',async(req,res)=>{
 
 router.put('/events/:id',async(req,res)=>{
   const event=await getEvent(req.params.id); const input=req.body||{};
-  if(!requireOrganizer(event,input.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,input.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   const updated={...event!};
   const teams=await getTeams(updated.id);
   // Official Free Fire scoring is server-enforced and cannot be customized.
@@ -496,7 +544,7 @@ router.put('/events/:id',async(req,res)=>{
 
 router.put('/events/:id/teams/:teamId',async(req,res)=>{
   const event=await getEvent(req.params.id);const input=req.body||{};
-  if(!requireOrganizer(event,input.organizerToken))return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,input.organizerToken,req.header('authorization'))))return bad(res,'Organizer access denied',403);
   const teams=await getTeams(req.params.id);const team=teams.find(t=>t.id===req.params.teamId);
   if(!team)return bad(res,'Team not found',404);
   const hasResults=Array.isArray(input.results);const results=hasResults?input.results.slice(0,event!.matches):[];

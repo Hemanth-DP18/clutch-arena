@@ -4,7 +4,7 @@ type ApiResponse<T> = { data:T };
 async function request<T>(method:string,path:string,body?:unknown,extraHeaders?:Record<string,string>):Promise<ApiResponse<T>> {
   const response=await fetch(base+path,{
     method,
-    headers:{...(body===undefined?{}:{'Content-Type':'application/json'}),...(extraHeaders||{})},
+    headers:{...(body===undefined?{}:{'Content-Type':'application/json'}),...(typeof localStorage!=='undefined'&&localStorage.getItem('ca-player-token')?{Authorization:'Bearer '+localStorage.getItem('ca-player-token')}:{}),...(extraHeaders||{})},
     body:body===undefined?undefined:JSON.stringify(body)
   });
   const text=await response.text();

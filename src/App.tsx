@@ -181,22 +181,11 @@ export default function App() {
     const teamId = params.get('team');
     const watchId = params.get('watch');
     const accessKey = params.get('key');
+    // Organizer credentials are never accepted from or written into URL fragments.
     if (organizerId && accessKey) {
-      setOrganizerTokens(current=>({...current,[organizerId]:accessKey}));
-      setActiveId(organizerId);
-      setTab('Manage');
-      void (async()=>{
-        await refresh(organizerId);
-        try {
-          const savedRoom=await api.post('/api/events/'+encodeURIComponent(organizerId)+'/organizer-room',{organizerToken:accessKey});
-          setRoomId(savedRoom.data.roomId||'');
-          setRoomPassword(savedRoom.data.roomPassword||'');
-          setGroupRoomDraft(savedRoom.data.groupRooms||{});
-        } catch {
-          setRoomId('');
-          setRoomPassword('');
-        }
-      })();
+      params.delete('key');
+      history.replaceState(null,'',location.pathname+location.search+'#manage='+encodeURIComponent(organizerId));
+      setActiveId(organizerId);setTab('Manage');void refresh(organizerId);
       return;
     }
     if (teamId && accessKey) {
@@ -238,10 +227,10 @@ export default function App() {
       const r = await api.post('/api/events',{name:name.trim(),game,type,format,mode,matches,groups,teamLimit,scoringMode:'ffws',eliminationPointsPerKill:1,placementPoints:[12,9,8,7,6,5,4,3,2,1,0,0],organizerToken},{Authorization:'Bearer '+playerToken});
       const id = r.data.event.id as string;
       setOrganizerTokens(v=>({...v,[id]:organizerToken}));
-      setName(''); setShowCreate(false); location.hash = `manage=${id}&key=${organizerToken}`; setTab('Manage'); await refresh(id);
-      flash('Event published! Save your private organizer link before closing this device.');
-      const link = location.origin + location.pathname + '#manage=' + id + '&key=' + organizerToken;
-      await navigator.clipboard?.writeText(link).catch(()=>{});
+      setName(''); setShowCreate(false); history.replaceState(null,'',location.pathname+location.search+'#manage='+encodeURIComponent(id)); setTab('Manage'); await refresh(id);
+      await navigator.clipboard?.writeText(location.origin+location.pathname+'#manage='+encodeURIComponent(id)).catch(()=>{});
+      flash('Event published. Manager link copied; keep the separate organizer key shown next.');
+      window.prompt('Save this private organizer key separately. Do not add it to a URL:',organizerToken);
     } catch(e:any) { flash(e?.response?.data?.error || 'Event could not be created.'); }
   };
   const submitAccount = async () => {
@@ -538,7 +527,7 @@ export default function App() {
   },[]);
   const copyViewerLink = () => { if(!active) return; copy(location.origin+location.pathname+'#watch='+active.id); };
   const copy = async (value:string) => { try { await navigator.clipboard.writeText(value); flash('Copied to clipboard.'); } catch { flash('Copy is unavailable in this browser.'); } };
-  const importOrganizerLink = () => { const raw=prompt('Paste your private organizer link:'); if(!raw)return;try{const u=new URL(raw);const id=u.hash.match(/manage=([^&]+)/)?.[1];const key=u.hash.match(/key=([^&]+)/)?.[1];if(!id||!key)throw new Error();const decoded=decodeURIComponent(id);location.hash=`manage=${decoded}&key=${key}`;setOrganizerTokens(v=>({...v,[decoded]:key}));setActiveId(decoded);setTab('Manage');void (async()=>{await refresh(decoded);try{const savedRoom=await api.post('/api/events/'+encodeURIComponent(decoded)+'/organizer-room',{organizerToken:key});setRoomId(savedRoom.data.roomId||'');setRoomPassword(savedRoom.data.roomPassword||'');setGroupRoomDraft(savedRoom.data.groupRooms||{});}catch{setRoomId('');setRoomPassword('');setGroupRoomDraft({});}})();flash('Manager workspace opened.');}catch{flash('That organizer link is not valid or the event was deleted.');} };
+  const importOrganizerLink = () => { const raw=prompt('Paste the public manager link or enter the event ID:');if(!raw)return;const id=raw.match(/manage=([^&#]+)/)?.[1]||raw.trim();const decoded=decodeURIComponent(id);if(!decoded||decoded.length>100)return flash('Enter a valid event ID or manager link.');const key=prompt('Enter the organizer key separately (it is not part of the URL):');if(!key)return;setOrganizerTokens(v=>({...v,[decoded]:key.trim()}));history.replaceState(null,'',location.pathname+location.search+'#manage='+encodeURIComponent(decoded));setActiveId(decoded);setTab('Manage');void (async()=>{await refresh(decoded);try{const savedRoom=await api.post('/api/events/'+encodeURIComponent(decoded)+'/organizer-room',{organizerToken:key.trim()});setRoomId(savedRoom.data.roomId||'');setRoomPassword(savedRoom.data.roomPassword||'');setGroupRoomDraft(savedRoom.data.groupRooms||{});flash('Organizer access verified.');}catch{setOrganizerTokens(v=>{const next={...v};delete next[decoded];return next;});setRoomId('');setRoomPassword('');setGroupRoomDraft({});flash('Organizer key was not accepted.');}})(); };
 
   return <div className={'shell role-'+roleMode+' tab-'+tab.toLowerCase().replace(' ','-')}>
     <header className="top"><a className="brand" href="#"><span className="brand-mark">C</span><span>CLUTCH<strong>ARENA</strong><small>INDIA ESPORTS HUB</small></span></a><nav><button className={tab==='Discover'?'on':''} onClick={()=>navigateTab('Discover')}>Discover</button><button className={tab==='Standings'?'on':''} onClick={()=>navigateTab('Standings')}>Standings</button>{Object.keys(organizerTokens).length>0&&<button className={tab==='Manage'?'on':''} onClick={()=>navigateTab('Manage')}>Manager</button>}{Object.keys(organizerTokens).length>0&&<button className={tab==='My events'?'on':''} onClick={()=>{navigateTab('My events');void refresh('');}}>My events</button>}<button className={tab==='Team'?'on':''} onClick={()=>{setTeamDetailSquadId('');setTeamView('overview');navigateTab('Team');void refresh(undefined);}}>My team</button><button className={tab==='Profile'?'on':''} onClick={()=>navigateTab('Profile')}>Profile</button>{playerProfile&&<button className={tab==='Reports'?'on':''} onClick={()=>navigateTab('Reports')}>Reports {eventReports.length>0?'('+eventReports.length+')':''}</button>}</nav><div className="top-actions"><button className="outline" onClick={installApp}><Download size={14}/> Install app</button><button className="outline" onClick={importOrganizerLink}>Organizer access</button><button className="outline" onClick={importTeamLink}>Team access</button><button className="outline account-action" onClick={()=>{if(playerProfile)navigateTab('Profile');else{setAccountMode('login');setShowAccount(true);}}}>{playerProfile?playerProfile.displayName:'Login / Sign up'}</button><button className="primary" onClick={()=>setShowCreate(true)}><Plus size={16}/> Host event</button></div></header>
