@@ -364,23 +364,6 @@ router.post('/teams/join',async(req,res)=>{
   res.status(201).json({squad:{id:result.rows[0].id,name:data.name,logo:data.logo||'',roster:data.roster,createdAt:data.createdAt,role:'Player'}});
 });
 
-router.post('/teams',async(req,res)=>{
-  const input=req.body||{};
-  if(typeof input.name!=='string'||input.name.trim().length<2||input.name.trim().length>40||!validRoster(input.players)||typeof input.accessToken!=='string'||input.accessToken.length<32) return bad(res,'Enter a team name and 4–5 players with unique numeric player UIDs (5–20 digits).');
-  const accessHash=digest(input.accessToken);
-  const id=randomUUID();
-  const code='CA-'+randomBytes(4).toString('hex').toUpperCase();
-  const codeHash=digest(code);
-  const squad:Squad={id,name:input.name.trim(),roster:input.players.map((p:{name:string;uid:string})=>({name:p.name.trim(),uid:p.uid.trim()})),createdAt:new Date().toISOString(),accessHash,codeHash};
-  try {
-    await pool.query('INSERT INTO ca_squads(id,code_hash,data) VALUES($1,$2,$3::jsonb)',[id,codeHash,JSON.stringify({name:squad.name,roster:squad.roster,createdAt:squad.createdAt,accessHash})]);
-  } catch(error:any) {
-    if(error?.code==='23505') return bad(res,'Please generate your team again; the invite code collided.',409);
-    throw error;
-  }
-  res.status(201).json({squad:{id,name:squad.name,roster:squad.roster,createdAt:squad.createdAt},teamCode:code});
-});
-
 router.get('/teams/:id',async(req,res)=>{
   const squad=await getSquad(req.params.id);
   if(!requireSquad(squad,req.header('x-team-access'))) return bad(res,'Team access denied',403);
