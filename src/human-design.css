@@ -335,3 +335,56 @@ footer span:first-child { color: #c4b4ff; font-weight: 800; letter-spacing: .8px
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Product-flow polish: keep the landing story on Discover, not inside workspaces. */
+.shell:not(.tab-discover) > main > .hero,
+.shell:not(.tab-discover) > main > .stats,
+.shell:not(.tab-discover) > main > .app-about {
+  display: none;
+}
+.shell:not(.tab-discover) > main > .content {
+  margin-top: 30px;
+  min-height: 55vh;
+}
+.shell:not(.tab-discover) > main > .content > .section-head {
+  padding-bottom: 17px;
+  border-bottom: 1px solid var(--ca-border-soft);
+}
+.shell:not(.tab-discover) > main > .content > .section-head h2 {
+  margin-bottom: 4px;
+}
+.shell:not(.tab-discover) > main > .content > .section-head p {
+  max-width: 650px;
+}
+.top nav button { transition: color .16s ease, border-color .16s ease; }
+.top nav button.on { color: #fff; }
+.mobile-nav button { min-width: 58px; border-radius: 9px; }
+.mobile-nav button.on {
+  color: #d7caff;
+  background: #211b35;
+}
+.mobile-nav button.on svg { color: #c5b1ff; }
+.content, .panel, .team-view-panel, .team-detail-page { min-width: 0; }
+.table-scroll { overscroll-behavior-x: contain; }
+.modal-bg { overscroll-behavior: contain; }
+.modal { scrollbar-width: thin; scrollbar-color: #4b4268 #141722; }
+@media (max-width: 680px) {
+  .shell:not(.tab-discover) > main > .content {
+    margin-top: 22px;
+    padding-bottom: calc(88px + env(safe-area-inset-bottom));
+  }
+  .shell:not(.tab-discover) > main > .content > .section-head h2 { font-size: 25px; }
+  .mobile-nav {
+    background: rgba(17,19,29,.96);
+    border: 1px solid #343047;
+    box-shadow: 0 12px 35px rgba(0,0,0,.42);
+    backdrop-filter: blur(18px);
+  }
+  .mobile-nav button {
+    flex: 1 0 58px;
+    min-height: 51px;
+    color: #9294a6;
+    font-size: 9px;
+  }
+  .mobile-nav button span { white-space: nowrap; }
+}
