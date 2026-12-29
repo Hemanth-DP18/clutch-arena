@@ -134,6 +134,10 @@ export async function cleanupInactiveSquads() {
 
 const requireOrganizer = async (event:Event|undefined,token:unknown,authorization: string|undefined) => { if(!event||typeof token!=='string'||!token||digest(token)!==event.organizerHash)return false; const player=await playerFromToken(authorization?.replace(/^Bearer\\s+/i,'')); return Boolean(player&&event.organizerPlayerId===player.id); };
 const requireTeam = (team:Team|undefined,eventId:string,token:unknown) => Boolean(team && team.eventId===eventId && typeof token==='string' && token.length>0 && digest(token)===team.accessHash);
+const nextAvailableSlot = (teams:Team[]) => {
+  const occupied=new Set(teams.map(team=>Number(team.slot)).filter(slot=>Number.isInteger(slot)&&slot>0));
+  let slot=1;while(occupied.has(slot))slot++;return slot;
+};
 
 // Serialize registrations per event. The event row lock makes capacity checks and
 // slot assignment atomic across concurrent requests, including registrations from
@@ -206,7 +210,7 @@ router.post('/events/:id/players/register',async(req,res)=>{
       const current=statusFor(event,entrants.length);if(current!=='Registration open')throw Object.assign(new Error(current),{code:'REGISTRATION_CLOSED'});
       if(entrants.some(t=>t.roster?.some(p=>p.playerId===player.id || (playerUid&&p.uid===playerUid))))throw Object.assign(new Error('DUPLICATE_PLAYER'),{code:'DUPLICATE_PLAYER'});
       if(event.teamLimit>0&&entrants.length>=event.teamLimit)throw Object.assign(new Error('CAPACITY'),{code:'CAPACITY'});
-      const slot=entrants.length+1;
+      const slot=nextAvailableSlot(entrants);
       const team:Team={id:randomUUID(),eventId:event.id,name:displayName,captain:displayName,roster:[{name:displayName,uid:playerUid,playerId:player.id,caid:player.caid}],slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor((slot-1)/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(accessToken)};
       await client.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[team.id,event.id,JSON.stringify(team)]);
       return team;
@@ -269,7 +273,7 @@ router.post('/events/:id/teams',async(req,res)=>{
       if(teams.some(t=>t.name.toLowerCase()===input.name.trim().toLowerCase()))throw Object.assign(new Error('DUPLICATE_NAME'),{code:'DUPLICATE_NAME'});
       const uidSet=new Set(playerUids);
       if(teams.some(t=>(t.roster||[]).some(p=>uidSet.has(p.uid))))throw Object.assign(new Error('DUPLICATE_UID'),{code:'DUPLICATE_UID'});
-      const slot=teams.length+1;
+      const slot=nextAvailableSlot(teams);
       const created:Team={id:randomUUID(),eventId:event.id,name:input.name.trim().slice(0,60),captain:String(roster[0].name).trim(),roster:roster.map((p:any)=>({name:String(p.name).trim(),uid:String(p.uid).trim()})),slot,group:event.type==='Tournament'?'Group '+String.fromCharCode(65+Math.floor((slot-1)/12)):undefined,createdAt:new Date().toISOString(),results:Array.from({length:event.matches},()=>({placement:0,kills:0,confirmed:false})),accessHash:digest(input.accessToken)};
       await client.query('INSERT INTO ca_teams(id,event_id,data) VALUES($1,$2,$3::jsonb)',[created.id,event.id,JSON.stringify(created)]);
       return created;
