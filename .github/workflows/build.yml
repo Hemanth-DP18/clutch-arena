@@ -1,31 +1,53 @@
-name: Build Clutch Arena
+name: Clutch Arena Phase 0 baseline
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
-  frontend:
+  baseline:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: clutch
+          POSTGRES_PASSWORD: clutch_test_password
+          POSTGRES_DB: clutch_arena_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U clutch -d clutch_arena_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://clutch:clutch_test_password@localhost:5432/clutch_arena_test
+      PORT: 4000
+      CORS_ORIGINS: http://localhost:5173
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
-      - run: npm run build
-
-  api:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
+      - name: Build React + Vite frontend
+        run: |
+          npm install
+          npm run build
+      - name: Build Express + TypeScript API
         working-directory: server
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm install
-      - run: npm run build
+        run: |
+          npm install
+          npm run build
+      - name: Start API against empty PostgreSQL database
+        working-directory: server
+        run: |
+          npm run start > /tmp/clutch-arena-api.log 2>&1 &
+          echo $! > /tmp/clutch-arena-api.pid
+      - name: Check readiness, sign-up, event creation and registration
+        run: node server/test/smoke.mjs
+      - name: Print API log on failure
+        if: failure()
+        run: |
+          if [ -f /tmp/clutch-arena-api.log ]; then cat /tmp/clutch-arena-api.log; fi
