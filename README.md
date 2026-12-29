@@ -20,7 +20,7 @@ The standalone API now supports:
 - Match result confirmation and standings data
 - Prize configuration and payout tracking
 - Private match room release to eligible registered teams
-- Team history archiving and automatic removal of completed events after 24 hours
+- Team history archiving and automatic removal of completed events after 10 days
 
 The frontend has been copied into the root Vite app and now uses a small native Fetch API client instead of `@appdeploy/client`. The legacy purple theme is preserved.
 
