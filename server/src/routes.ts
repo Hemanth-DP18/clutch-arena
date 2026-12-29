@@ -7,12 +7,22 @@ type Squad = { id:string; name:string; roster:{name:string;uid:string;playerId?:
 type Team = { id:string; lobbySquadNumbers?:Record<string,number>; squadId?:string; eventId:string; name:string; captain:string; roster:{name:string;uid:string;playerId?:string;caid?:string}[]; slot:number; group?:string; createdAt:string; results:{placement:number;kills:number;confirmed:boolean}[]; accessHash:string };
 type Event = { id:string; scoringMode?:'ffws'|'custom'; eliminationPointsPerKill?:number; placementPoints?:number[]; name:string; game:string; type:'Tournament'|'Scrim'; format?:'Solo'|'Squad'; mode:string; matches:number; groups:number; teamLimit:number; status:string; stage:string; createdAt:string; completedAt?:string; organizerHash:string; organizerPlayerId?:string; roomReleaseMinutes?:number; roomId?:string; roomPassword?:string; registrationOpensAt?:string; registrationClosesAt?:string; autoScheduleStartAt?:string; matchIntervalMinutes?:number; groupRooms?:Record<string,{roomId:string;roomPassword:string}>; matchSchedule?:MatchSlot[] };
 const router = Router();
+// Express 4 does not forward rejected async route promises automatically.
+const routeRegistrar = router as any;
+for (const method of ['get','post','put','patch','delete','options','head']) {
+  const original = routeRegistrar[method].bind(router);
+  routeRegistrar[method] = (path: string, ...handlers: any[]) => original(path, ...handlers.map(handler =>
+    typeof handler === 'function' && handler.constructor?.name === 'AsyncFunction'
+      ? (req: Request, res: Response, next: (error?: unknown) => void) => Promise.resolve(handler(req,res,next)).catch(next)
+      : handler
+  ));
+}
 const digest = (value:string) => createHash('sha256').update(value).digest('hex');
 const makePasswordHash=(password:string,salt:string)=>scryptSync(password,salt,64).toString('hex');
 const validPlayerUid=(uid:unknown)=>typeof uid==='string'&&/^\d{5,20}$/.test(uid.trim());
 const playerFromToken=async(token:unknown)=>{
   if(typeof token!=='string'||token.length<32)return undefined;
-  const result=await pool.query('SELECT id,username,profile FROM ca_players WHERE token_hash=$1',[digest(token)]);
+  const result=await pool.query('SELECT id,username,profile FROM ca_players WHERE token_hash=$1 AND token_expires_at > now()',[digest(token)]);
   const row=result.rows[0];if(!row)return undefined;
   const profile={...(row.profile||{})};
   if(!profile.caid){
@@ -122,7 +132,7 @@ export async function cleanupInactiveSquads() {
   return result.rowCount||0;
 }
 
-const requireOrganizer = (event:Event|undefined,token:unknown) => Boolean(event && typeof token==='string' && token.length>0 && digest(token)===event.organizerHash);
+const requireOrganizer = async (event:Event|undefined,token:unknown,authorization: string|undefined) => { if(!event||typeof token!=='string'||!token||digest(token)!==event.organizerHash)return false; const player=await playerFromToken(authorization?.replace(/^Bearer\\s+/i,'')); return Boolean(player&&event.organizerPlayerId===player.id); };
 const requireTeam = (team:Team|undefined,eventId:string,token:unknown) => Boolean(team && team.eventId===eventId && typeof token==='string' && token.length>0 && digest(token)===team.accessHash);
 
 
@@ -134,7 +144,7 @@ router.post('/players/register',async(req,res)=>{
   for(let attempt=0;attempt<8;attempt++){
     caid='CAID-'+randomBytes(4).toString('hex').toUpperCase();
     try{
-      await pool.query('INSERT INTO ca_players(id,username,password_salt,password_hash,token_hash,profile) VALUES($1,$2,$3,$4,$5,$6::jsonb)',[id,username,salt,passwordHash,digest(token),JSON.stringify({displayName,uid,caid,createdAt:new Date().toISOString()})]);
+      await pool.query('INSERT INTO ca_players(id,username,password_salt,password_hash,token_hash,token_expires_at,profile) VALUES($1,$2,$3,$4,$5,now()+interval \'30 days\',$6::jsonb)',[id,username,salt,passwordHash,digest(token),JSON.stringify({displayName,uid,caid,createdAt:new Date().toISOString()})]);
       break;
     }catch(error:any){
       if(error?.code==='23505' && String(error?.constraint||'').includes('username'))return bad(res,'That username is already taken. Choose another.',409);
@@ -159,7 +169,7 @@ router.post('/players/login',async(req,res)=>{
     }
     if(!profile.caid)return bad(res,'Could not assign a Clutch Arena ID. Please try again.',503);
   }
-  await pool.query('UPDATE ca_players SET token_hash=$2,profile=$3::jsonb,updated_at=now() WHERE id=$1',[row.id,digest(token),JSON.stringify(profile)]);
+  await pool.query('UPDATE ca_players SET token_hash=$2,token_expires_at=now()+interval \'30 days\',profile=$3::jsonb,updated_at=now() WHERE id=$1',[row.id,digest(token),JSON.stringify(profile)]);
   res.json({token,profile:{id:row.id,username:row.username,...profile}});
 });
 router.get('/players/me',async(req,res)=>{const player=await playerFromToken(req.header('authorization')?.replace(/^Bearer\s+/i,''));if(!player)return bad(res,'Please sign in again.',401);res.json({profile:player});});
@@ -441,7 +451,7 @@ router.post('/events/:id/teams/register-code',async(req,res)=>{
 
 router.post('/events/:id/organizer-room',async(req,res)=>{
   const event=await getEvent(req.params.id);
-  if(!requireOrganizer(event,req.body?.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,req.body?.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   res.json({roomId:event!.roomId||'',roomPassword:event!.roomPassword||'',groupRooms:event!.groupRooms||{},roomReleaseMinutes:10});
 });
 
@@ -464,7 +474,7 @@ router.delete('/events/:id',async(req,res)=>{
 
 router.put('/events/:id',async(req,res)=>{
   const event=await getEvent(req.params.id); const input=req.body||{};
-  if(!requireOrganizer(event,input.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,input.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   const updated={...event!};
   const teams=await getTeams(updated.id);
   // Official Free Fire scoring is server-enforced and cannot be customized.
