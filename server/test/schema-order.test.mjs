@@ -46,7 +46,8 @@ test('registration slots are assigned from the locked team list', async () => {
   assert.match(routes, /const slot=nextAvailableSlot\(entrants\)/);
   assert.match(routes, /const slot=nextAvailableSlot\(teams\)/);
   assert.match(routes, /await client\.query\('COMMIT'\)/);
-  assert.match(routes, /await client\.query\('ROLLBACK'\)/);\n  assert.match(routes, /const nextAvailableSlot = \\(teams:Team\\[\\]\\)/);
+  assert.match(routes, /await client\.query\('ROLLBACK'\)/);
+  assert.match(routes, /const nextAvailableSlot = \(teams:Team\[\]\)/);
 });
 
 test('organizer authorization requires a signed-in owner and deletion passes the bearer token', async () => {
