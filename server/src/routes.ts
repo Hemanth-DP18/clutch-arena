@@ -440,7 +440,7 @@ router.post('/events/:id/organizer-room',async(req,res)=>{
 
 router.put('/events/:id/room',async(req,res)=>{
   const event=await getEvent(req.params.id);
-  if(!requireOrganizer(event,req.body?.organizerToken)) return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,req.body?.organizerToken,req.header('authorization')))) return bad(res,'Organizer access denied',403);
   if(event!.type==='Tournament'){const rooms=req.body.groupRooms&&typeof req.body.groupRooms==='object'?req.body.groupRooms:{};const clean:Record<string,{roomId:string;roomPassword:string}>={};for(const [group,value] of Object.entries(rooms) as [string,any][]){const id=String(value?.roomId||'').trim().slice(0,80),pw=String(value?.roomPassword||'').trim().slice(0,80);if((id&&!pw)||(!id&&pw))return bad(res,'Enter both room credentials for '+group+'.');if(id&&pw)clean[group.slice(0,30)]={roomId:id,roomPassword:pw};}if(!Object.keys(clean).length)return bad(res,'Add room credentials for at least one group.');event!.groupRooms=clean;event!.roomId=undefined;event!.roomPassword=undefined;}else{const id=String(req.body.roomId||'').trim().slice(0,80),pw=String(req.body.roomPassword||'').trim().slice(0,80);if(!id||!pw)return bad(res,'Enter both the room ID and room password');event!.roomId=id;event!.roomPassword=pw;}event!.roomReleaseMinutes=10;await saveEvent(event!);res.json({ok:true,roomReleaseMinutes:event!.roomReleaseMinutes});
 });
 
@@ -489,7 +489,7 @@ router.put('/events/:id',async(req,res)=>{
 
 router.put('/events/:id/teams/:teamId',async(req,res)=>{
   const event=await getEvent(req.params.id);const input=req.body||{};
-  if(!requireOrganizer(event,input.organizerToken))return bad(res,'Organizer access denied',403);
+  if(!(await requireOrganizer(event,input.organizerToken,req.header('authorization'))))return bad(res,'Organizer access denied',403);
   const teams=await getTeams(req.params.id);const team=teams.find(t=>t.id===req.params.teamId);
   if(!team)return bad(res,'Team not found',404);
   const hasResults=Array.isArray(input.results);const results=hasResults?input.results.slice(0,event!.matches):[];
