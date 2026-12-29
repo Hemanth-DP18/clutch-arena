@@ -43,10 +43,10 @@ test('all public event registration paths use the serialized event-row lock', as
 
 test('registration slots are assigned from the locked team list', async () => {
   const routes = await readFile(new URL('../src/routes.ts', import.meta.url), 'utf8');
-  assert.match(routes, /const slot=entrants\.length\+1/);
-  assert.match(routes, /const slot=teams\.length\+1/g);
+  assert.match(routes, /const slot=nextAvailableSlot\(entrants\)/);
+  assert.match(routes, /const slot=nextAvailableSlot\(teams\)/);
   assert.match(routes, /await client\.query\('COMMIT'\)/);
-  assert.match(routes, /await client\.query\('ROLLBACK'\)/);
+  assert.match(routes, /await client\.query\('ROLLBACK'\)/);\n  assert.match(routes, /const nextAvailableSlot = \\(teams:Team\\[\\]\\)/);
 });
 
 test('organizer authorization requires a signed-in owner and deletion passes the bearer token', async () => {
